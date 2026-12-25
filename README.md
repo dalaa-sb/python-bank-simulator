@@ -9,9 +9,11 @@ A command-line banking simulator that lets two users open accounts in different 
 ## Features
 
 - **PIN login** with bcrypt hashing (PINs are never stored in plain text)
+- **Saved accounts**: enter the same name and PIN next time to pick up where you left off
+- **All-or-nothing transfers**: both balances and the log entry are saved together
 - **Encrypted storage**: balances and transaction logs are encrypted with Fernet before being saved to SQLite
 - **Multi-currency accounts**: USD, EUR, GBP and AED, with live exchange rates and a fallback to stored rates when offline
-- **Fraud flagging**: an Isolation Forest model flags unusual transaction amounts
+- **Fraud flagging**: an Isolation Forest model flags unusual transaction amounts. It learns from only six sample rows, so treat it as a demonstration of the technique, not real fraud detection
 - **AI insights (optional)**: with an OpenAI API key, the app explains flagged transactions and gives short balance tips
 - **Transfer suggestions (experimental)**: a small reinforcement learning demo built with Stable-Baselines3
 - **Rate limiting** on account actions and **input validation** on names, amounts and currencies
@@ -67,9 +69,18 @@ python bankSimulator.py
 
 ---
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+---
+
 ## How it works
 
-1. Create two accounts, each with a name, base currency, starting balance and 4-digit PIN.
+1. Create two accounts, each with a name, base currency, starting balance and 4-digit PIN. If a name is already saved, its PIN opens the existing account.
 2. Choose an account and log in with its PIN.
 3. Check the balance, deposit, withdraw, or transfer to the other account in any supported currency.
 4. Amounts are converted to the account's base currency automatically, and unusual amounts are flagged.
@@ -81,6 +92,7 @@ python-bank-simulator/
 ├── bankSimulator.py      # main app
 ├── config_sample.json    # fallback exchange rates and fraud model sample data
 ├── requirements.txt
+├── tests/                # transfers, PINs, exchange rates and saved accounts
 ├── .env.example          # template for your keys
 └── DISCLAIMER.md
 ```
@@ -89,7 +101,7 @@ python-bank-simulator/
 
 - Train the fraud model on a larger, realistic transaction dataset
 - Support more than two accounts
-- Add unit tests and a simple web interface
+- Add a simple web interface
 
 ---
 

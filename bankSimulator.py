@@ -14,16 +14,13 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from ratelimit import limits, sleep_and_retry
 from openai import OpenAI
 from dotenv import load_dotenv
-from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv
-import gymnasium as gym
 import getpass
 
 # Load ENCRYPTION_KEY and OPENAI_API_KEY from the .env file
 load_dotenv()
 
-# Set decimal precision for money calculations
-getcontext().prec = 10
+# Enough digits to keep the cents on the largest allowed balance (1,000,000,000.00)
+getcontext().prec = 28
 
 # OpenAI client (optional: AI features are skipped if no key is set)
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
@@ -50,7 +47,7 @@ def load_config() -> dict:
     raise FileNotFoundError('No config.json or config_sample.json found.')
 
 # Set up SQLite database
-engine = create_engine('sqlite:///bank.db', connect_args={'check_same_thread': False})
+engine = create_engine(os.getenv('DATABASE_URL', 'sqlite:///bank.db'), connect_args={'check_same_thread': False})
 Session = sessionmaker(bind=engine)
 
 # Updated base class for SQLAlchemy 2.0
@@ -61,7 +58,7 @@ class Base(DeclarativeBase):
 class AccountRecord(Base):
     __tablename__ = 'accounts'
     id: Mapped[int] = mapped_column(primary_key=True)
-    owner: Mapped[str] = mapped_column(String)
+    owner: Mapped[str] = mapped_column(String, unique=True)
     encrypted_balance: Mapped[str] = mapped_column(Text)
     base_currency: Mapped[str] = mapped_column(String)
     hashed_pin: Mapped[str] = mapped_column(Text)
@@ -79,6 +76,9 @@ Base.metadata.create_all(engine)
 @limits(calls=5, period=60)
 def rate_limited_action():
     pass
+
+MAX_PIN_ATTEMPTS = 3
+
 
 class Currency:
     SUPPORTED = ['USD', 'EUR', 'GBP', 'AED']
@@ -114,6 +114,21 @@ class Currency:
         rate = Currency.get_exchange_rate_to_usd(from_currency)
         return amount * rate
 
+def get_cipher() -> Fernet:
+    key = os.getenv('ENCRYPTION_KEY')
+    if not key:
+        raise ValueError('ENCRYPTION_KEY not set in environment variables')
+    return Fernet(key.encode())
+
+
+def encrypt(text: str) -> str:
+    return get_cipher().encrypt(text.encode()).decode()
+
+
+def decrypt(text: str) -> str:
+    return get_cipher().decrypt(text.encode()).decode()
+
+
 class BankAccount:
     def __init__(self, owner: str, balance: float, base_currency: str = 'USD', pin: str = ''):
         self._owner = owner.strip()
@@ -126,7 +141,7 @@ class BankAccount:
         if not Currency.is_valid(self._base_currency):
             raise ValueError('Invalid base currency.')
         self._hashed_pin = bcrypt.hashpw(pin.encode(), bcrypt.gensalt()) if pin else None
-        self._save_to_db()
+        self._create_in_db()
 
     @property
     def owner(self) -> str:
@@ -140,48 +155,42 @@ class BankAccount:
     def base_currency(self) -> str:
         return self._base_currency
 
-    def _save_to_db(self):
-        session = Session()
-        try:
-            record = session.query(AccountRecord).filter_by(owner=self._owner).first()
-            if not record:
-                record = AccountRecord(
-                    owner=self._owner,
-                    base_currency=self._base_currency,
-                    hashed_pin=self._hashed_pin.decode() if self._hashed_pin else None
-                )
-            key = os.getenv('ENCRYPTION_KEY')
-            if not key:
-                raise ValueError("ENCRYPTION_KEY not set in environment variables")
-            cipher = Fernet(key.encode())
-            record.encrypted_balance = cipher.encrypt(str(self._balance).encode()).decode()
-            # Keep PIN and currency in sync if an account with this name already exists
-            if self._hashed_pin:
-                record.hashed_pin = self._hashed_pin.decode()
-            record.base_currency = self._base_currency
-            session.add(record)
-            session.commit()
-        except Exception as e:
-            session.rollback()
-            print(f"Database error in _save_to_db: {e}")
-            raise
-        finally:
-            session.close()
+    @staticmethod
+    def exists(owner: str) -> bool:
+        with Session() as session:
+            return session.query(AccountRecord).filter_by(owner=owner.strip()).first() is not None
+
+    @classmethod
+    def open(cls, owner: str, pin: str) -> 'BankAccount':
+        """Open a saved account. The balance, currency and PIN stay as they were."""
+        with Session() as session:
+            record = session.query(AccountRecord).filter_by(owner=owner.strip()).first()
+        if record is None:
+            raise ValueError('Account not found.')
+        account = cls.__new__(cls)
+        account._owner = record.owner
+        account._base_currency = record.base_currency
+        account._hashed_pin = record.hashed_pin.encode() if record.hashed_pin else None
+        if not account.authenticate_pin(pin):
+            raise ValueError('Invalid PIN.')
+        account._balance = account.balance
+        return account
+
+    def _create_in_db(self):
+        if self.exists(self._owner):
+            raise ValueError('An account with this name already exists.')
+        with Session.begin() as session:
+            session.add(AccountRecord(
+                owner=self._owner,
+                base_currency=self._base_currency,
+                hashed_pin=self._hashed_pin.decode() if self._hashed_pin else '',
+                encrypted_balance=encrypt(str(self._balance)),
+            ))
 
     def _load_balance_from_db(self) -> Decimal:
-        session = Session()
-        try:
-            record = session.query(AccountRecord).filter_by(owner=self._owner).first()
-            if record and record.encrypted_balance:
-                key = os.getenv('ENCRYPTION_KEY')
-                if not key:
-                    raise ValueError("ENCRYPTION_KEY not set in environment variables")
-                cipher = Fernet(key.encode())
-                decrypted = cipher.decrypt(record.encrypted_balance.encode()).decode()
-                return Decimal(decrypted)
-            return Decimal('0')
-        finally:
-            session.close()
+        with Session() as session:
+            record = session.query(AccountRecord).filter_by(owner=self._owner).one()
+            return Decimal(decrypt(record.encrypted_balance))
 
     def authenticate_pin(self, pin: str) -> bool:
         session = Session()
@@ -241,6 +250,11 @@ class BankAccount:
 
     def _auto_suggest_transfer(self, other: 'BankAccount') -> str:
         try:
+            # Imported here because these are slow to load and only this demo needs them
+            import gymnasium as gym
+            from stable_baselines3 import PPO
+            from stable_baselines3.common.vec_env import DummyVecEnv
+
             class BankingEnv(gym.Env):
                 def __init__(self):
                     super(BankingEnv, self).__init__()
@@ -289,9 +303,8 @@ class BankAccount:
         current_balance = self.balance
         if current_balance + converted_amount > Decimal('1000000000'):
             raise ValueError('Deposit would exceed maximum balance.')
-        self._balance = current_balance + converted_amount
-        self._save_to_db()
-        self._log_transaction(f'Deposit: {amount:.2f} {currency} by {self._owner}')
+        save_balances({self: current_balance + converted_amount},
+                      f'Deposit: {amount:.2f} {currency} by {self._owner}')
         usd_equivalent = Currency.convert_to_usd(float(converted_amount), self._base_currency)
         print(f'\n Deposited {amount:.2f} {currency.upper()} ({Currency.get_name(currency)})✅')
         print(f'   Converted to: {converted_amount:.2f} {self._base_currency} ({Currency.get_name(self._base_currency)})')
@@ -314,9 +327,8 @@ class BankAccount:
         current_balance = self.balance
         if converted_amount > current_balance:
             raise ValueError(f'Insufficient balance. Current balance: {current_balance:.2f} {self._base_currency}')
-        self._balance = current_balance - converted_amount
-        self._save_to_db()
-        self._log_transaction(f'Withdrawal: {amount:.2f} {currency} by {self._owner}')
+        save_balances({self: current_balance - converted_amount},
+                      f'Withdrawal: {amount:.2f} {currency} by {self._owner}')
         usd_equivalent = Currency.convert_to_usd(float(converted_amount), self._base_currency)
         print(f'\nWithdrew {amount:.2f} {currency.upper()} ({Currency.get_name(currency)})✅ ')
         print(f'   Converted to: {converted_amount:.2f} {self._base_currency} ({Currency.get_name(self._base_currency)})')
@@ -337,7 +349,7 @@ class BankAccount:
 
     def transfer_to(self, other: 'BankAccount', amount: float, currency: str):
         rate_limited_action()
-        if self is other:
+        if self.owner == other.owner:
             raise ValueError('Cannot transfer to the same account.')
         if amount <= 0 or not math.isfinite(amount):
             raise ValueError('Transfer amount must be positive and finite.')
@@ -354,11 +366,9 @@ class BankAccount:
         other_current_balance = other.balance
         if other_current_balance + converted_receiver > Decimal('1000000000'):
             raise ValueError('Transfer would exceed recipient\'s maximum balance.')
-        self._balance = current_balance - converted_sender
-        other._balance = other_current_balance + converted_receiver
-        self._save_to_db()
-        other._save_to_db()
-        self._log_transaction(f'Transfer: {amount:.2f} {currency} from {self._owner} to {other._owner}')
+        save_balances({self: current_balance - converted_sender,
+                       other: other_current_balance + converted_receiver},
+                      f'Transfer: {amount:.2f} {currency} from {self._owner} to {other._owner}')
 
         sender_usd = Currency.convert_to_usd(float(converted_sender), self._base_currency)
         receiver_usd = Currency.convert_to_usd(float(converted_receiver), other._base_currency)
@@ -373,23 +383,17 @@ class BankAccount:
         if suggestion:
             print(f'\n   {suggestion}')
 
-    def _log_transaction(self, message: str):
-        session = Session()
-        try:
-            key = os.getenv('ENCRYPTION_KEY')
-            if not key:
-                raise ValueError("ENCRYPTION_KEY not set in environment variables")
-            cipher = Fernet(key.encode())
-            encrypted_message = cipher.encrypt(message.encode()).decode()
-            log = TransactionLog(encrypted_message=encrypted_message)
-            session.add(log)
-            session.commit()
-        except Exception as e:
-            session.rollback()
-            print(f"Database error in _log_transaction: {e}")
-            raise
-        finally:
-            session.close()
+
+def save_balances(balances: 'dict[BankAccount, Decimal]', log_message: str):
+    """Save every new balance and the log entry together, so either all of it is saved or none."""
+    with Session.begin() as session:
+        for account, balance in balances.items():
+            record = session.query(AccountRecord).filter_by(owner=account.owner).one()
+            record.encrypted_balance = encrypt(str(balance))
+        session.add(TransactionLog(encrypted_message=encrypt(log_message)))
+    for account, balance in balances.items():
+        account._balance = balance
+
 
 def is_valid_name(name: str) -> bool:
     trimmed = name.strip()
@@ -404,17 +408,16 @@ def is_valid_name(name: str) -> bool:
     return True
 
 def get_exchange_rate(from_currency: str, to_currency: str) -> float:
+    """Live rate, or the stored one when offline. Never guesses: a missing rate is an error."""
     try:
         response = requests.get(f'https://api.exchangerate-api.com/v4/latest/{from_currency}', timeout=5)
         response.raise_for_status()
-        data = response.json()
-        return data['rates'].get(to_currency, 1.0)
+        rate = response.json()['rates'][to_currency]
     except (requests.RequestException, KeyError):
-        try:
-            config = load_config()
-            return config.get('exchange_rates', {}).get(f'{from_currency}_to_{to_currency}', 1.0)
-        except (FileNotFoundError, json.JSONDecodeError):
-            raise ValueError('Exchange rate unavailable. Please check API or config.')
+        rate = load_config().get('exchange_rates', {}).get(f'{from_currency}_to_{to_currency}')
+    if not rate or rate <= 0:
+        raise ValueError(f'No exchange rate available from {from_currency} to {to_currency}.')
+    return rate
 
 def get_valid_name(prompt: str) -> str:
     while True:
@@ -472,6 +475,35 @@ def get_hidden_pin(prompt: str) -> str:
     else:
         return getpass.getpass(prompt)
 
+def open_or_create_account(prompt: str, taken: str = '') -> Optional[BankAccount]:
+    """Open the saved account with this name after a PIN check, or create a new one."""
+    name = get_valid_name(prompt)
+    while name == taken:
+        print('\nThe second account needs a different name.')
+        name = get_valid_name(prompt)
+
+    if BankAccount.exists(name):
+        print(f'\n{name} already has an account. Enter its PIN to open it.')
+        for _ in range(MAX_PIN_ATTEMPTS):
+            try:
+                return BankAccount.open(name, get_pin(name))
+            except ValueError as e:
+                print(f'\n{e}')
+        print('\nToo many wrong PINs.')
+        return None
+
+    base_currency = get_valid_currency(f'Choose base currency for {name}: ')
+    balance = get_valid_balance(name)
+    pin = get_pin(name)
+    try:
+        account = BankAccount(name, balance, base_currency, pin)
+    except Exception as e:
+        print(f' Error creating account for {name}: {e}❌')
+        return None
+    print(f' Account for {name} created successfully!✅')
+    return account
+
+
 def main():
     print("Initializing database...")
     Base.metadata.create_all(engine)
@@ -488,36 +520,15 @@ def main():
         print(f"   {curr}: {name} | 1 {curr} = ${to_usd:.2f} USD")
     print()
 
-    name1 = get_valid_name('Enter name for first account: ')
-    base_currency1 = get_valid_currency(f'Choose base currency for {name1}: ')
-    balance1 = get_valid_balance(name1)
-    pin1 = get_pin(name1)
-    if balance1 == 0:
-        print(f'Note: The account for {name1} is empty.')
-
-    try:
-        account1 = BankAccount(name1, balance1, base_currency1, pin1)
-        print(f" Account for {name1} created successfully!✅")
-    except Exception as e:
-        print(f" Error creating account for {name1}: {e}❌")
+    account1 = open_or_create_account('Enter name for first account: ')
+    if account1 is None:
         return
-
-    name2 = get_valid_name('\nEnter name for second account: ')
-    base_currency2 = get_valid_currency(f'Choose base currency for {name2}: ')
-    balance2 = get_valid_balance(name2)
-    pin2 = get_pin(name2)
-    if balance2 == 0:
-        print(f'Note: The account for {name2} will start empty.')
-
-    try:
-        account2 = BankAccount(name2, balance2, base_currency2, pin2)
-        print(f" Account for {name2} created successfully!✅")
-    except Exception as e:
-        print(f" Error creating account for {name2}: {e}❌")
+    account2 = open_or_create_account('\nEnter name for second account: ', taken=account1.owner)
+    if account2 is None:
         return
 
     print('\n' + '='*50)
-    print('           ACCOUNTS CREATED')
+    print('            ACCOUNTS READY')
     print('='*50)
     print('\nAccount 1:')
     account1.show_balance()
@@ -542,17 +553,15 @@ def main():
             break
 
         current_account = None
-        current_pin = ''
         if account_choice == '1':
             current_account = account1
-            current_pin = pin1
         elif account_choice == '2':
             current_account = account2
-            current_pin = pin2
         else:
             print('\n Invalid choice. Try again.❌')
             continue
 
+        rate_limited_action()  # slows down PIN guessing
         entered_pin = get_hidden_pin(f'Enter PIN for account of {current_account.owner}: ')
         if not current_account.authenticate_pin(entered_pin):
             print(' Invalid PIN. Access denied.❌')
