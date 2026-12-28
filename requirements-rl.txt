@@ -1,0 +1,4 @@
+# Optional: the experimental transfer suggestions. This installs PyTorch, which is large.
+-r requirements.txt
+gymnasium==1.4.0
+stable-baselines3==2.9.2

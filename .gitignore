@@ -1,12 +1,23 @@
+# Secrets and local settings
 .env
+config.json
+
+# Data and logs
 *.db
 *.sqlite
 *.sqlite3
-config.json
+*.log
+
+# Python
 __pycache__/
 *.pyc
+.venv/
 venv/
 env/
+.pytest_cache/
+.ruff_cache/
+
+# Editors and system files
 .vscode/
 .idea/
 .DS_Store

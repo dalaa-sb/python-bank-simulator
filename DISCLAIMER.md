@@ -1,32 +1,10 @@
-# Project Disclaimer
+# Disclaimer
 
-## ⚠️IMPORTANT NOTICE⚠️
+Central D Bank is a learning project, not banking software.
 
-This project, **Central D Bank System** is:
+- Don't use it with real money or real personal data. Use made-up names and amounts.
+- The security features show common techniques. Nobody has audited them professionally.
+- The unusual amount alerts, AI insights and transfer suggestions are demonstrations, not financial advice.
+- Keep your encryption key and API keys in `.env`, which Git ignores.
 
-### NOT FOR PRODUCTION USE
-- This is an **educational simulation**
-- **DO NOT** use with real money or sensitive data
-- Security features are **UNDER REVIEW**
-
-###  UNDER ACTIVE DEVELOPMENT 🛠️
-- Code structure is being refactored
-- Features are being tested and improved
-- Documentation is being updated
-
-### EDUCATIONAL PURPOSE ONLY
-- Created for learning and portfolio
-- Demonstrates programming concepts
-- Shows security implementation patterns
-
-### SECURITY NOTES 🔒
-- While encryption is implemented, this is NOT a professionally audited system
-- Use only with test/dummy data
-- Keep all API keys in `.env` file (not committed)
-
-## Contact
-For questions or concerns, please open an issue on GitHub.
-
----
-
-*Last Updated: 20 JAN*
+Questions or problems? Please open an issue on GitHub.

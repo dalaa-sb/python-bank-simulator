@@ -1,0 +1,9 @@
+bcrypt
+cryptography
+numpy
+openai
+python-dotenv
+ratelimit
+requests
+scikit-learn
+sqlalchemy
